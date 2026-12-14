@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:sqflite/sqflite.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart' as sqflite_ffi;
 import 'package:path/path.dart' as p;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -21,23 +20,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-
-  // Windows non dispone del backend nativo di sqflite mobile:
-  // usa SQLite via FFI mantenendo invariata la logica del database.
-  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-    sqflite_ffi.sqfliteFfiInit();
-    databaseFactory = sqflite_ffi.databaseFactoryFfi;
-  }
-
-  // Le notifiche locali sono usate su Android/iOS/macOS.
-  // Su Windows/Linux le saltiamo per evitare che il plugin blocchi l'avvio.
-  if (!Platform.isWindows && !Platform.isLinux) {
-    await NotificationService.instance.initialize();
-  }
+  await NotificationService.instance.initialize();
   await DatabaseHelper.instance.createAutomaticBackup();
-  if (!Platform.isWindows && !Platform.isLinux) {
-    await NotificationService.instance.refreshMonthlyReminder();
-  }
+  await NotificationService.instance.refreshMonthlyReminder();
   runApp(const PreventiviApp());
 }
 
@@ -112,23 +97,16 @@ class NotificationService {
   static const _appointmentNotificationBaseId = 800000;
 
   Future<void> initialize() async {
-    if (Platform.isWindows || Platform.isLinux) return;
     tz.initializeTimeZones();
     tz.setLocalLocation(tz.getLocation('Europe/Rome'));
 
     const android = AndroidInitializationSettings('@mipmap/ic_launcher');
-    const darwin = DarwinInitializationSettings();
-    const settings = InitializationSettings(
-      android: android,
-      iOS: darwin,
-      macOS: darwin,
-    );
+    const settings = InitializationSettings(android: android);
 
     await _plugin.initialize(settings);
   }
 
   Future<bool> requestPermission() async {
-    if (Platform.isWindows || Platform.isLinux) return false;
     final android = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
     final granted = await android?.requestNotificationsPermission();
@@ -144,7 +122,6 @@ class NotificationService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_enabledKey, enabled);
 
-    if (Platform.isWindows || Platform.isLinux) return;
 
     if (!enabled) {
       await _plugin.cancel(_notificationId);
@@ -159,7 +136,6 @@ class NotificationService {
       _appointmentNotificationBaseId + clientId;
 
   Future<void> cancelAppointmentReminder(int clientId) async {
-    if (Platform.isWindows || Platform.isLinux) return;
     await _plugin.cancel(_appointmentNotificationId(clientId));
   }
 
@@ -168,7 +144,6 @@ class NotificationService {
     required String clientName,
     required String? appointmentDate,
   }) async {
-    if (Platform.isWindows || Platform.isLinux) return;
     await cancelAppointmentReminder(clientId);
     if (appointmentDate == null || appointmentDate.trim().isEmpty) return;
 
@@ -204,8 +179,6 @@ class NotificationService {
         importance: Importance.high,
         priority: Priority.high,
       ),
-      iOS: DarwinNotificationDetails(),
-      macOS: DarwinNotificationDetails(),
     );
 
     await _plugin.zonedSchedule(
@@ -219,7 +192,6 @@ class NotificationService {
   }
 
   Future<void> refreshMonthlyReminder() async {
-    if (Platform.isWindows || Platform.isLinux) return;
     if (!await isEnabled()) return;
 
     final saldi = await DatabaseHelper.instance.getPreventiviDaSaldare();
@@ -249,8 +221,6 @@ class NotificationService {
         importance: Importance.high,
         priority: Priority.high,
       ),
-      iOS: DarwinNotificationDetails(),
-      macOS: DarwinNotificationDetails(),
     );
 
     await _plugin.zonedSchedule(
@@ -669,6 +639,7 @@ CREATE TABLE schede_parrocchie (
 
   Future<int> insertFattura({
     required String numero,
+    required DateTime data,
     required String cliente,
     required List<Map<String, dynamic>> articoli,
     required double ivaPercent,
@@ -678,7 +649,7 @@ CREATE TABLE schede_parrocchie (
   }) async {
     final id = await (await database).insert('fatture', {
       'numero': numero,
-      'data': DateTime.now().toIso8601String(),
+      'data': data.toIso8601String(),
       'cliente': cliente,
       'articoli': jsonEncode(articoli),
       'iva_percent': ivaPercent,
@@ -693,6 +664,7 @@ CREATE TABLE schede_parrocchie (
   Future<int> updateFattura({
     required int id,
     required String numero,
+    required DateTime data,
     required String cliente,
     required List<Map<String, dynamic>> articoli,
     required double ivaPercent,
@@ -703,6 +675,7 @@ CREATE TABLE schede_parrocchie (
     final db = await database;
     final values = {
       'numero': numero,
+      'data': data.toIso8601String(),
       'cliente': cliente,
       'articoli': jsonEncode(articoli),
       'iva_percent': ivaPercent,
@@ -1346,6 +1319,7 @@ class PdfGenerator {
 
   static Future<void> generaECondividiFattura({
     required String numero,
+    required DateTime dataFattura,
     required String cliente,
     required List<Map<String, dynamic>> articoli,
     required double ivaPercent,
@@ -1381,7 +1355,7 @@ class PdfGenerator {
     });
     final iva = imponibile * ivaPercent / 100;
     final totale = imponibile + iva;
-    final data = DateFormat('dd/MM/yyyy').format(DateTime.now());
+    final data = DateFormat('dd/MM/yyyy').format(dataFattura);
     final gold = PdfColor.fromHex('#B8860B');
 
     String value(String key) => (datiCliente?[key] ?? '').toString().trim();
@@ -1531,30 +1505,7 @@ class PdfGenerator {
     final safeNumero = numero.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     final filename = 'Fattura_Pro-Forma_$safeNumero.pdf';
 
-    // Su Windows la condivisione nativa di Printing può fallire in alcune
-    // configurazioni desktop. Salviamo quindi direttamente il PDF e lo
-    // apriamo con il programma PDF predefinito di Windows.
-    if (Platform.isWindows) {
-      Directory? downloads;
-      try {
-        downloads = await getDownloadsDirectory();
-      } catch (_) {}
-      final directory = downloads ?? await getApplicationDocumentsDirectory();
-      final file = File(p.join(directory.path, filename));
-      await file.writeAsBytes(pdfBytes, flush: true);
-
-      final result = await Process.run(
-        'explorer.exe',
-        [file.path],
-        runInShell: false,
-      );
-      if (result.exitCode != 0) {
-        throw Exception('PDF creato in: ${file.path}');
-      }
-      return;
-    }
-
-    // Su Android/iOS mantiene la condivisione del PDF.
+    // Su Android apre la condivisione del PDF.
     final condiviso = await Printing.sharePdf(
       bytes: pdfBytes,
       filename: filename,
@@ -1733,10 +1684,12 @@ class CreaFatturaScreen extends StatefulWidget {
 
 class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
   final _numero = TextEditingController();
+  final _data = TextEditingController();
   final _iva = TextEditingController(text: '0');
   final _cliente = TextEditingController();
   final _iban = TextEditingController();
   String? cliente;
+  DateTime dataFattura = DateTime.now();
   String pagamento = 'Contanti';
   final List<Map<String, dynamic>> articoli = [];
   bool salvando = false;
@@ -1751,6 +1704,8 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
     final f = widget.fattura;
     if (f != null) {
       _numero.text = (f['numero'] ?? '').toString();
+      dataFattura = DateTime.tryParse((f['data'] ?? '').toString()) ?? DateTime.now();
+      _data.text = DateFormat('dd/MM/yyyy').format(dataFattura);
       cliente = (f['cliente'] ?? '').toString();
       _cliente.text = cliente ?? '';
       _iva.text = ((f['iva_percent'] as num?)?.toDouble() ?? 0).toString();
@@ -1785,6 +1740,7 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
         } catch (_) {}
       }
     }
+    _data.text = DateFormat('dd/MM/yyyy').format(dataFattura);
     if (mounted) setState(() {});
   }
 
@@ -1910,6 +1866,7 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
         await DatabaseHelper.instance.updateFattura(
           id: (widget.fattura!['id'] as num).toInt(),
           numero: numero,
+          data: dataFattura,
           cliente: cliente!,
           articoli: articoli,
           ivaPercent: ivaPercent,
@@ -1920,6 +1877,7 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
       } else {
         await DatabaseHelper.instance.insertFattura(
           numero: numero,
+          data: dataFattura,
           cliente: cliente!,
           articoli: articoli,
           ivaPercent: ivaPercent,
@@ -1934,6 +1892,7 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
       try {
         await PdfGenerator.generaECondividiFattura(
           numero: numero,
+          dataFattura: dataFattura,
           cliente: cliente!,
           articoli: articoli,
           ivaPercent: ivaPercent,
@@ -1966,6 +1925,7 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
   @override
   void dispose() {
     _numero.dispose();
+    _data.dispose();
     _iva.dispose();
     _cliente.dispose();
     _iban.dispose();
@@ -2011,6 +1971,34 @@ class _CreaFatturaScreenState extends State<CreaFatturaScreen> {
                       helperText: 'Progressivo modificabile e digitabile',
                       prefixIcon: Icon(Icons.numbers_rounded),
                     ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    readOnly: true,
+                    controller: _data,
+                    decoration: const InputDecoration(
+                      labelText: 'Data fattura',
+                      helperText: 'Tocca per modificare la data',
+                      prefixIcon: Icon(Icons.calendar_month_outlined),
+                      suffixIcon: Icon(Icons.edit_calendar_outlined),
+                    ),
+                    onTap: () async {
+                      final scelta = await showDatePicker(
+                        context: context,
+                        initialDate: dataFattura,
+                        firstDate: DateTime(2000),
+                        lastDate: DateTime(2100),
+                        helpText: 'Seleziona la data della fattura',
+                        cancelText: 'ANNULLA',
+                        confirmText: 'CONFERMA',
+                      );
+                      if (scelta != null && mounted) {
+                        setState(() {
+                          dataFattura = scelta;
+                          _data.text = DateFormat('dd/MM/yyyy').format(scelta);
+                        });
+                      }
+                    },
                   ),
                   const SizedBox(height: 12),
                   TextField(
@@ -2312,6 +2300,7 @@ class _ListaFattureScreenState extends State<ListaFattureScreen> {
                   onPressed: () async {
                     await PdfGenerator.generaECondividiFattura(
                       numero: f['numero'].toString(),
+                      dataFattura: data,
                       cliente: f['cliente'].toString(),
                       articoli: articoli,
                       ivaPercent: (f['iva_percent'] as num?)?.toDouble() ?? 0,
@@ -5291,23 +5280,8 @@ class _SchedaParrocchiaScreenState extends State<SchedaParrocchiaScreen> {
           .replaceAll(RegExp(r'_+'), '_');
       final filename = 'Scheda_Parrocchia_${safeName.isEmpty ? 'Senza_Nome' : safeName}.pdf';
 
-      if (Platform.isWindows) {
-        Directory? downloads;
-        try {
-          downloads = await getDownloadsDirectory();
-        } catch (_) {}
-        final directory = downloads ?? await getApplicationDocumentsDirectory();
-        final file = File(p.join(directory.path, filename));
-        await file.writeAsBytes(pdfBytes, flush: true);
-        await Process.run('explorer.exe', [file.path], runInShell: false);
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('PDF salvato in: ${file.path}')),
-        );
-      } else {
-        final condiviso = await Printing.sharePdf(bytes: pdfBytes, filename: filename);
-        if (!condiviso) throw Exception('Impossibile aprire la condivisione del PDF.');
-      }
+      final condiviso = await Printing.sharePdf(bytes: pdfBytes, filename: filename);
+      if (!condiviso) throw Exception('Impossibile aprire la condivisione del PDF.');
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
